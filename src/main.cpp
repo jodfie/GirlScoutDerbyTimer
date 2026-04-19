@@ -2,6 +2,8 @@
 #include <Bounce2.h>
 #include <SPI.h>
 #include <Wire.h>
+#include <WiFi.h>
+#include <WebServer.h>
 #include <TimerScreen.h>
 
 // ESP32 WROOM32 Lolin Pinout: https://www.mischianti.org/wp-content/uploads/2020/11/ESP32-WeMos-LOLIN32-pinout-mischianti.png
@@ -18,14 +20,33 @@
 #define BRIGHTNESS_LOW 10
 #define BRIGHTNESS_OFF 0
 
+// WiFi Access Point Configuration
+#define WIFI_ENABLED true
+#define WIFI_AP_SSID "GirlScoutDerby"
+#define WIFI_AP_PASS "raceday2026"
+#define WIFI_AP_CHANNEL 6
+#define WIFI_MAX_CLIENTS 8
+
+// Serial Protocol Mode — true for DerbyNet (MiscJunk PDT), false for GPRM
+#define DERBYNET_MODE true
+
 // https://grandprix-software-central.com/index.php/software/faq/faq/95-gprm-custom - Details for GPRM
 #define COMMAND_GATE_CHECK 'G'                         //This command will ask the timer to check if the start gate is open or not.
 #define COMMAND_TIMER_RESET 'R'                        //This command will tell the timer to reset itself so it is ready for the next heat. Any results or indications of finish order should be cleared from the computer screen and the timer's display.
 #define COMMAND_FORCE_DATA_SEND 'F'                    //This command is used if you want to halt the timing (e.g. a car doesn't finish or there is an empty lane). If supported by the timer, pressing the Escape key will prompt the timer to return whatever data that it does have. In this case, any cars that had not finished will be given the maximum time. This command is not necessary if the timer sends the data for a lane as soon as the lane has finished timing. If the timer doesn't support this command, then you must wait until the timer times out before the results will be displayed on screen.
-const char *RESPONSE_TIMER_READY = "READY";            //This command will tell the timer to reset itself so it is ready for the next heat. Any results or indications of finish order should be cleared from the computer screen and the timer's display.
-const char *RESPONSE_GATE_OPEN = "GATE OPEN";          //This is the response that the timer will send back to indicate that the start gate is open.
-const char *RESPONSE_GATE_CLOSED = "GATE CLOSED";      //This is the response that the timer will send back to indicate that the start gate is closed.
-const char *RESPONSE_TIMER_STARTED_MESSAGE = "RACING"; //This is the message that the timer will send back to indicate that the heat has started (start gate has opened).
+#if DERBYNET_MODE
+  const char *RESPONSE_TIMER_READY = "K";
+  const char *RESPONSE_GATE_OPEN = "O";
+  const char *RESPONSE_GATE_CLOSED = "";
+  const char *RESPONSE_TIMER_STARTED_MESSAGE = "B";
+  const char *RESULT_SEPARATOR = "=";
+#else
+  const char *RESPONSE_TIMER_READY = "READY";
+  const char *RESPONSE_GATE_OPEN = "GATE OPEN";
+  const char *RESPONSE_GATE_CLOSED = "GATE CLOSED";
+  const char *RESPONSE_TIMER_STARTED_MESSAGE = "RACING";
+  const char *RESULT_SEPARATOR = " ";
+#endif
 const uint8_t LANE_PINS[8] = {33, 32, 39, 36, 34, 35, 25, 26}; // 1st four are right, unsure about the rest
 const short SCREENMODE_LANETIMES = 0;
 const short SCREENMODE_SENSOR_OUTPUT = 1;
@@ -78,6 +99,18 @@ Bounce trigger = Bounce();
 Bounce screenModeButton = Bounce();
 Bounce extraButton = Bounce();
 vector<LaneInfo> Lanes; // essentially an array of Lanes
+
+#if WIFI_ENABLED
+WebServer webServer(80);
+String webResultsJSON = "[]";
+String webRaceStatus = "idle";
+unsigned long webRaceCount = 0;
+unsigned long webLastUpdateMs = 0;
+void handleWebRoot();
+void handleWebAPI();
+void handleWebAPIStatus();
+void updateWebResults();
+#endif
 
 // Computes the time in seconds from beginning of race
 float getTimeInSeconds(long durationInMicros)
@@ -271,6 +304,21 @@ void setup()
 
   detectPresenceOfLanes();
 
+#if WIFI_ENABLED
+  WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS, WIFI_AP_CHANNEL, 0, WIFI_MAX_CLIENTS);
+  IPAddress apIP = WiFi.softAPIP();
+  Serial.print("WiFi AP started: "); Serial.println(WIFI_AP_SSID);
+  Serial.print("Browse to: http://"); Serial.println(apIP);
+  char wifiBuf[80];
+  sprintf(wifiBuf, "WiFi:\n%s\n%s", WIFI_AP_SSID, apIP.toString().c_str());
+  screen.print(wifiBuf);
+  delay(2000);
+  webServer.on("/", handleWebRoot);
+  webServer.on("/api/results", handleWebAPI);
+  webServer.on("/api/status", handleWebAPIStatus);
+  webServer.begin();
+#endif
+
 }
 
 // Sorting Functions
@@ -286,11 +334,14 @@ void outputRaceTimes()
   sort(Lanes.begin(), Lanes.end(), laneTimeSorterFunction);
 
   for (auto& lane : Lanes) {
-    sprintf(buffer,"%d %3.4f\n", lane.laneNumber, getTimeInSeconds(lane.raceDuration));
+    sprintf(buffer,"%d%s%3.4f\n", lane.laneNumber, RESULT_SEPARATOR, getTimeInSeconds(lane.raceDuration));
     result.concat(buffer);
   }
   Serial.println(result);
   screen.displayResults(result);
+#if WIFI_ENABLED
+  updateWebResults();
+#endif
 }
 
 void outputSensorReadouts()
@@ -369,6 +420,9 @@ void loop()
       initializeLanesForRacing(Racing);
       Serial.println(RESPONSE_TIMER_STARTED_MESSAGE);
       raceStatus = RaceInProgress;
+#if WIFI_ENABLED
+      webRaceStatus = "racing";
+#endif
       screenMode = SCREENMODE_LANETIMES;
       screen.print("Race\nIn\nProgress");
       updateLEDs();
@@ -414,6 +468,10 @@ void loop()
     screenMode = SCREENMODE_LANETIMES;
     outputRaceTimes();
     raceStatus = Idle;
+#if WIFI_ENABLED
+    webRaceStatus = "done";
+    webRaceCount++;
+#endif
     break;
   case Idle:
     break;
@@ -433,7 +491,11 @@ void loop()
     case COMMAND_GATE_CHECK:
       if (triggerStatus == ReadyToRelease)
       {
+        #if DERBYNET_MODE
+        // PDT protocol: silence means gate is closed
+        #else
         Serial.println(RESPONSE_GATE_CLOSED);
+        #endif
       }
       else
       {
@@ -460,4 +522,131 @@ void loop()
       break;
     }
   }
+
+#if WIFI_ENABLED
+  webServer.handleClient();
+#endif
 }
+
+// ── WiFi Handler Functions ─────────────────────────────────────────────────
+
+#if WIFI_ENABLED
+
+void updateWebResults() {
+  sort(Lanes.begin(), Lanes.end(), laneTimeSorterFunction);
+  String json = "[";
+  for (unsigned int i = 0; i < Lanes.size(); i++) {
+    if (i > 0) json += ",";
+    char timeBuf[16];
+    sprintf(timeBuf, "%.4f", getTimeInSeconds(Lanes[i].raceDuration));
+    const char *st = Lanes[i].status == Finished  ? "finished" :
+                     Lanes[i].status == TooSlow    ? "tooslow"  :
+                     Lanes[i].status == NotInUse   ? "notinuse" : "racing";
+    json += "{\"lane\":" + String(Lanes[i].laneNumber) +
+            ",\"place\":" + String(i + 1) +
+            ",\"time\":" + String(timeBuf) +
+            ",\"status\":\"" + st + "\"}";
+  }
+  json += "]";
+  webResultsJSON = json;
+  webLastUpdateMs = millis();
+}
+
+void handleWebAPI() {
+  webServer.send(200, "application/json", webResultsJSON);
+}
+
+void handleWebAPIStatus() {
+  String json = "{\"status\":\"" + webRaceStatus +
+                "\",\"heat\":" + String(webRaceCount) +
+                ",\"updatedMs\":" + String(webLastUpdateMs) + "}";
+  webServer.send(200, "application/json", json);
+}
+
+void handleWebRoot() {
+  // Mobile-friendly race results page.  All dynamic data injected via fetch() using
+  // textContent / safe DOM methods — no innerHTML with untrusted input.
+  String html = F(
+    "<!DOCTYPE html>"
+    "<html lang='en'>"
+    "<head>"
+    "<meta charset='UTF-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1'>"
+    "<title>Girl Scout Derby Timer</title>"
+    "<style>"
+    "*{box-sizing:border-box;margin:0;padding:0}"
+    "body{background:#0c1220;color:#e8eaf6;font-family:system-ui,sans-serif;"
+         "min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:16px}"
+    "h1{font-size:1.4rem;letter-spacing:.05em;margin-bottom:4px;color:#90caf9}"
+    ".ssid{font-size:.75rem;color:#546e7a;margin-bottom:16px}"
+    "#banner{width:100%;max-width:480px;border-radius:10px;padding:12px 16px;"
+            "font-size:1.1rem;font-weight:700;text-align:center;margin-bottom:16px;"
+            "transition:background .4s,color .4s}"
+    ".b-idle{background:#263238;color:#78909c}"
+    ".b-racing{background:#b71c1c;color:#fff;animation:pulse 1s infinite}"
+    ".b-done{background:#1b5e20;color:#a5d6a7}"
+    "@keyframes pulse{0%,100%{opacity:1}50%{opacity:.6}}"
+    "#lanes{width:100%;max-width:480px;display:flex;flex-direction:column;gap:10px}"
+    ".lane{background:#131f2e;border-radius:10px;padding:14px 16px;"
+           "display:flex;align-items:center;gap:14px;border:1px solid #1e2d40}"
+    ".place{font-size:1.6rem;font-weight:900;width:36px;text-align:center;flex-shrink:0}"
+    ".p1{color:#ffd700}.p2{color:#c0c0c0}.p3{color:#cd7f32}.p4{color:#546e7a}"
+    ".lane-num{font-size:.8rem;color:#546e7a;flex-grow:1}"
+    ".time{font-family:monospace;font-size:1.25rem;color:#b3e5fc;letter-spacing:.04em}"
+    ".heat{font-size:.8rem;color:#455a64;margin-top:16px}"
+    "</style>"
+    "</head>"
+    "<body>"
+    "<h1>Girl Scout Derby Timer</h1>"
+  );
+  html += "<div class='ssid'>WiFi: ";
+  html += WIFI_AP_SSID;
+  html += "</div>";
+  html += F(
+    "<div id='banner' class='b-idle'>Waiting for race&#8230;</div>"
+    "<div id='lanes'></div>"
+    "<div class='heat' id='heat'></div>"
+    "<script>"
+    "var PLACE_SYM=['#1','#2','#3','#4'];"
+    "var PLACE_CLS=['p1','p2','p3','p4'];"
+    "function refresh(){"
+      "Promise.all([fetch('/api/results'),fetch('/api/status')])"
+      ".then(function(rs){return Promise.all([rs[0].json(),rs[1].json()])})"
+      ".then(function(data){"
+        "var results=data[0],status=data[1];"
+        "var banner=document.getElementById('banner');"
+        "if(status.status==='racing'){"
+          "banner.className='b-racing';banner.textContent='RACING!';"
+        "}else if(status.status==='done'){"
+          "banner.className='b-done';banner.textContent='FINISHED';"
+        "}else{"
+          "banner.className='b-idle';banner.textContent='Waiting for race\u2026';"
+        "}"
+        "var sorted=results.slice().sort(function(a,b){return a.time-b.time;});"
+        "var lanesEl=document.getElementById('lanes');"
+        "while(lanesEl.firstChild)lanesEl.removeChild(lanesEl.firstChild);"
+        "sorted.forEach(function(lane,i){"
+          "var div=document.createElement('div');div.className='lane';"
+          "var pl=document.createElement('span');"
+          "pl.className='place '+(PLACE_CLS[i]||'p4');"
+          "pl.textContent=PLACE_SYM[i]||'#'+(i+1);"
+          "var ln=document.createElement('span');ln.className='lane-num';"
+          "ln.textContent='Lane '+lane.lane;"
+          "var tm=document.createElement('span');tm.className='time';"
+          "tm.textContent=lane.time.toFixed(4)+'s';"
+          "div.appendChild(pl);div.appendChild(ln);div.appendChild(tm);"
+          "lanesEl.appendChild(div);"
+        "});"
+        "var heatEl=document.getElementById('heat');"
+        "heatEl.textContent=status.heat>0?'Heat #'+status.heat:'';"
+      "}).catch(function(){});"
+    "}"
+    "refresh();"
+    "setInterval(refresh,1500);"
+    "</script>"
+    "</body></html>"
+  );
+  webServer.send(200, "text/html", html);
+}
+
+#endif

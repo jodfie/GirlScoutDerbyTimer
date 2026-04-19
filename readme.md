@@ -1,3 +1,17 @@
+# Girl Scout Derby Timer — Fork Overview
+
+> **This fork adds WiFi live-results display and DerbyNet serial compatibility.**
+> See [docs/OPTION-C-SETUP.md](docs/OPTION-C-SETUP.md) for full setup instructions.
+
+## New Features (this fork)
+
+- **WiFi Access Point with live results web page** — the ESP32 creates a hotspot; any phone or tablet can browse to `http://192.168.4.1` and watch race results update in real time.
+- **DerbyNet (MiscJunk PDT) serial protocol** — compatible with [DerbyNet](https://jeffpiazza.github.io/derbynet/) using the `derby-timer.jar` auto-detect as a "MiscJunk PDT" timer.
+- **Toggle between DerbyNet and GPRM modes** — set `DERBYNET_MODE true/false` in `src/main.cpp`.
+- **All WiFi code is guarded by `#if WIFI_ENABLED`** — set to `false` to compile without WiFi for smaller firmware.
+
+---
+
 # Overview
 This is a Pinewood Derby race timer software system designed to run on an ESP32-based microcontroller with support for a 128x32 monochrome SSD1306 OLED screen. Race results are shown on scren and relayed via serial connection (9600,8,N,1). Expects 4 racing lanes. Software tweaks could be made easily to support more (with most of the work to dispaly the results to the OLED screen).
 
